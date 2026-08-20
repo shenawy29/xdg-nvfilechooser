@@ -51,6 +51,7 @@ impl FileChooser {
     fn opts_to_string(options: &HashMap<String, Value<'_>>) -> String {
         options
             .iter()
+            .filter(|(k, _)| is_lua_ident(k))
             .map(|(k, v)| value_to_lua(k, v))
             .collect::<Vec<_>>()
             .join(", ")
@@ -165,6 +166,37 @@ impl FileChooser {
     }
 }
 
+/// Escapes a string for embedding in a single-quoted Lua literal that is then
+/// handed to `nvim -c`. Option keys and values arrive over D-Bus from whatever
+/// application opened the dialog, so they are untrusted: unescaped, a value
+/// like `a', x = os.execute('...'), y = 'b` breaks out of the literal and runs
+/// as Lua. `|` is escaped as well, because Vim splits an Ex command line on it
+/// before the Lua chunk is ever parsed.
+fn lua_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '|' => out.push_str("\\124"),
+            // Always three digits, so a following digit can't extend the escape.
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\{:03}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Option keys become bare identifiers in the generated table constructor, so
+/// anything that isn't a plain Lua identifier is dropped rather than escaped.
+fn is_lua_ident(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn value_to_lua(k: &str, v: &Value) -> String {
     match v {
         Value::Array(a) => {
@@ -172,7 +204,7 @@ fn value_to_lua(k: &str, v: &Value) -> String {
             if !bytes.is_empty() {
                 let s = String::from_utf8_lossy(&bytes);
                 let s = s.trim_end_matches('\0');
-                return format!("{k} = '{s}'");
+                return format!("{k} = '{}'", lua_escape(s));
             }
 
             let entries: Vec<String> = a
@@ -190,7 +222,10 @@ fn value_to_lua(k: &str, v: &Value) -> String {
                         _ => None,
                     })?;
                     let globs = format_globs(patterns);
-                    Some(format!("{{ name = '{name}', globs = {{ {globs} }} }}"))
+                    Some(format!(
+                        "{{ name = '{}', globs = {{ {globs} }} }}",
+                        lua_escape(name)
+                    ))
                 })
                 .collect();
 
@@ -208,17 +243,20 @@ fn value_to_lua(k: &str, v: &Value) -> String {
             match patterns {
                 Some(pats) => {
                     let globs = format_globs(pats);
-                    format!("{k} = {{ name = '{name}', globs = {{ {globs} }} }}")
+                    format!(
+                        "{k} = {{ name = '{}', globs = {{ {globs} }} }}",
+                        lua_escape(name)
+                    )
                 }
                 None => format!("{k} = {{}}"),
             }
         }
         Value::Bool(b) => format!("{k} = {b}"),
-        Value::Str(s) => format!("{k} = '{s}'"),
+        Value::Str(s) => format!("{k} = '{}'", lua_escape(s)),
         Value::U32(n) => format!("{k} = {n}"),
         Value::I32(n) => format!("{k} = {n}"),
 
-        _ => format!("{k} = '{v}'"),
+        _ => format!("{k} = '{}'", lua_escape(&v.to_string())),
     }
 }
 
@@ -236,7 +274,10 @@ fn format_globs(patterns: &[Value]) -> String {
             let Value::Str(pattern) = &fields[1] else {
                 return None;
             };
-            Some(format!("{{ kind = {kind}, pattern = '{pattern}' }}"))
+            Some(format!(
+                "{{ kind = {kind}, pattern = '{}' }}",
+                lua_escape(pattern)
+            ))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -486,6 +527,71 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let uris = FileChooser::read_results(path);
         assert!(uris.is_empty());
+    }
+
+    #[test]
+    fn test_lua_escape_breakout_attempt() {
+        let v = Value::from("a', x = os.execute('touch /tmp/pwned'), y = 'b");
+        assert_eq!(
+            value_to_lua("current_name", &v),
+            "current_name = 'a\\', x = os.execute(\\'touch /tmp/pwned\\'), y = \\'b'"
+        );
+    }
+
+    #[test]
+    fn test_lua_escape_backslash_and_controls() {
+        let v = Value::from("a\\b\nc\rd\te");
+        assert_eq!(value_to_lua("k", &v), "k = 'a\\\\b\\010c\\013d\\009e'");
+    }
+
+    #[test]
+    fn test_lua_escape_bar_is_not_literal() {
+        // Vim splits an Ex command line on a literal `|` before Lua parses it.
+        let v = Value::from("a|call system('id')");
+        let out = value_to_lua("k", &v);
+        assert!(!out.contains('|'));
+        assert_eq!(out, "k = 'a\\124call system(\\'id\\')'");
+    }
+
+    #[test]
+    fn test_lua_escape_digit_after_escape_is_unambiguous() {
+        let v = Value::from("\n7");
+        assert_eq!(value_to_lua("k", &v), "k = '\\0107'");
+    }
+
+    #[test]
+    fn test_escapes_apply_to_globs_and_filter_names() {
+        let filters: Value<'_> = vec![(
+            "ev'il".to_string(),
+            vec![(0u32, "*.txt', z = os.exit(), q = '")],
+        )]
+        .into();
+        let out = value_to_lua("filters", &filters);
+        assert_eq!(
+            out,
+            "filters = { { name = 'ev\\'il', globs = { { kind = 0, pattern = '*.txt\\', z = os.exit(), q = \\'' } } } }"
+        );
+    }
+
+    #[test]
+    fn test_is_lua_ident() {
+        assert!(is_lua_ident("current_name"));
+        assert!(is_lua_ident("_x9"));
+        assert!(!is_lua_ident(""));
+        assert!(!is_lua_ident("9lives"));
+        assert!(!is_lua_ident("x = 1, y"));
+        assert!(!is_lua_ident("a-b"));
+    }
+
+    #[test]
+    fn test_opts_to_string_drops_non_identifier_keys() {
+        let mut opts = HashMap::new();
+        opts.insert("multiple".to_string(), Value::Bool(true));
+        opts.insert(
+            "x = 1, y = os.execute('id'), z".to_string(),
+            Value::Bool(true),
+        );
+        assert_eq!(FileChooser::opts_to_string(&opts), "multiple = true");
     }
 
     #[test]
